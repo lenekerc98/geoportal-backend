@@ -30,7 +30,23 @@ API RESTful y motor de procesamiento geoespacial para el **Sistema Geoportal Cat
 
 ---
 
-## 🏗️ Estructura del Proyecto
+## 🏗️ Diagrama de Arquitectura & Estructura
+
+```mermaid
+flowchart LR
+    FE["geoportal-frontend (React + Leaflet)"] -->|"HTTPS + JWT"| API["FastAPI ASGI (Uvicorn)"]
+    subgraph Core["Servicios & Routers"]
+        API --> GIS["Router GIS & Dibujo Topológico"]
+        API --> CAD["CAD / Shapefile Service (ezdxf + Shapely)"]
+        API --> ORTO["Ortofoto & Catalogación Service (boto3)"]
+        API --> AUTH["Auth JWT + Multi-Empresa + Auditoría"]
+    end
+    GIS --> PG[("PostgreSQL / PostGIS")]
+    CAD --> PG
+    AUTH --> PG
+    API --> SQL[("SQL Server Externo")]
+    ORTO --> S3[("AWS S3 Buckets")]
+```
 
 ```text
 app/
