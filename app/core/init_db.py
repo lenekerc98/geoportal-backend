@@ -238,7 +238,7 @@ def init_db_schema(engine):
 
                 connection.execute(text("DROP VIEW IF EXISTS catastro.v_predio_completo CASCADE"))
                 connection.execute(text("""
-                    CREATE OR REPLACE VIEW catastro.v_predio_completo AS
+                    CREATE OR REPLACE VIEW catastro.v_predio_completo WITH (security_invoker = true) AS
                     SELECT 
                         p.id,
                         p.cod_catastral,

@@ -20,9 +20,10 @@ from sqlalchemy import text
 logger = logging.getLogger(__name__)
 
 GRUPO_QGIS = "qgis_lectura"
+GRUPO_EDITOR = "qgis_editor"
 _NOMBRE_RE = re.compile(r"^[a-z_][a-z0-9_]{2,40}$")
 _RESERVADOS = {"postgres", "public", "current_user", "session_user", "rdsadmin",
-               "rds_superuser", "rdsrepladmin", "rds_iam", GRUPO_QGIS}
+               "rds_superuser", "rdsrepladmin", "rds_iam", GRUPO_QGIS, "qgis_editor"}
 
 
 def nombre_valido(username: Optional[str]) -> Optional[str]:
@@ -59,20 +60,13 @@ def _existe(db, nombre: str) -> bool:
 
 
 def asegurar_grupo(engine) -> None:
-    """Crea el grupo de solo lectura para QGIS (idempotente)."""
-    try:
-        with engine.begin() as conn:
-            if conn.execute(text("SELECT 1 FROM pg_roles WHERE rolname = :g"), {"g": GRUPO_QGIS}).first() is None:
-                conn.execute(text(f"CREATE ROLE {GRUPO_QGIS} NOLOGIN"))
-            conn.execute(text(f"GRANT USAGE ON SCHEMA catastro TO {GRUPO_QGIS}"))
-            conn.execute(text(f"GRANT SELECT ON ALL TABLES IN SCHEMA catastro TO {GRUPO_QGIS}"))
-            conn.execute(text(f"ALTER DEFAULT PRIVILEGES IN SCHEMA catastro GRANT SELECT ON TABLES TO {GRUPO_QGIS}"))
-    except Exception as e:
-        logger.warning("No se pudo preparar el grupo %s: %s", GRUPO_QGIS, e)
+    """Grupos qgis_lectura / qgis_editor, RLS y triggers de edición (idempotente)."""
+    from app.core.qgis_edicion import instalar
+    instalar(engine)
 
 
 def sincronizar(db, username: str, habilitado: bool, password: Optional[str] = None,
-                activo: bool = True) -> Optional[str]:
+                activo: bool = True, editor: bool = False) -> Optional[str]:
     """
     Crea/actualiza/inhabilita la cuenta QGIS del usuario.
     Devuelve un mensaje de aviso (str) si algo no se pudo hacer, o None.
@@ -96,6 +90,11 @@ def sincronizar(db, username: str, habilitado: bool, password: Optional[str] = N
                 if password:
                     db.execute(text(f"ALTER ROLE {nombre} WITH PASSWORD :p"), {"p": password})
                 db.execute(text(f"ALTER ROLE {nombre} {'LOGIN' if activo else 'NOLOGIN'}"))
+                # Edición desde QGIS solo con el permiso qgis_editar
+                if editor:
+                    db.execute(text(f"GRANT {GRUPO_EDITOR} TO {nombre}"))
+                else:
+                    db.execute(text(f"REVOKE {GRUPO_EDITOR} FROM {nombre}"))
                 if not password and not existe:
                     return "Cuenta QGIS creada sin contraseña: se activará cuando el usuario cambie su contraseña."
             elif existe:
@@ -128,7 +127,8 @@ def eliminar(db, username: str) -> None:
     try:
         with db.begin_nested():
             if _existe(db, nombre) and _es_rol_qgis(db, nombre):
-                db.execute(text(f"DROP OWNED BY {nombre}"))
+                # Las cuentas QGIS no son dueñas de objetos: basta DROP ROLE
+                # (DROP OWNED requiere privilegios del rol en PostgreSQL 16+)
                 db.execute(text(f"DROP ROLE {nombre}"))
     except Exception as e:
         logger.warning("No se pudo eliminar la cuenta QGIS %s: %s", nombre, e)

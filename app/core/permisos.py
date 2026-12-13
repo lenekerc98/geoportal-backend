@@ -47,7 +47,8 @@ CATALOGO = {
     "gestion_empresas": "Gestión de empresas y proyectos",
     "cartas_topograficas": "Cartas topográficas y CAD",
     "parametros_sistema": "Parámetros del sistema",
-    "qgis_sync": "Conexión con QGIS Desktop",
+    "qgis_sync": "Conexión con QGIS Desktop (ver)",
+    "qgis_editar": "Editar predios desde QGIS Desktop",
 }
 
 # Clave heredada -> claves nuevas que habilita
@@ -66,7 +67,7 @@ _LEGADO = {
 
 # Permisos que un rol antiguo NO obtiene por omisión (solo admins)
 _SOLO_ADMIN_POR_DEFECTO = {
-    "gestion_usuarios", "gestion_empresas", "parametros_sistema", "qgis_sync",
+    "gestion_usuarios", "gestion_empresas", "parametros_sistema", "qgis_sync", "qgis_editar",
 }
 
 SUPERADMIN_NOMBRES = {"superadmin", "superadministrador"}

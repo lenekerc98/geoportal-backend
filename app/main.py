@@ -29,6 +29,11 @@ migrar_permisos_roles(engine)
 from app.core.pg_roles import asegurar_grupo as asegurar_grupo_qgis
 asegurar_grupo_qgis(engine)
 
+# Hilo que regenera vértices/linderos y audita los cambios hechos desde QGIS
+if os.getenv("QGIS_WORKER", "true").lower() == "true":
+    from app.core.qgis_edicion import iniciar_worker as iniciar_worker_qgis
+    iniciar_worker_qgis()
+
 # /docs, /redoc y /openapi.json solo si ENABLE_API_DOCS=true (desactivados en producción)
 _docs = os.getenv("ENABLE_API_DOCS", "false").lower() == "true"
 app = FastAPI(

@@ -355,7 +355,8 @@ async def create_user(user: schemas.UsuarioCreate, db: Session = Depends(get_db)
 
     # Cuenta PostgreSQL de solo lectura para QGIS, solo si el rol tiene qgis_sync
     if tiene_permiso(type("U", (), {"rol": db_role})(), "qgis_sync"):
-        aviso = pg_roles.sincronizar(db, user.username, True, password=user.password)
+        aviso = pg_roles.sincronizar(db, user.username, True, password=user.password,
+                                     editor=tiene_permiso(type("U", (), {"rol": db_role})(), "qgis_editar"))
         if aviso:
             log_audit(db, "WARNING", "QGIS_ROLE", aviso)
 
@@ -465,7 +466,8 @@ async def update_user(id_usuario: int, user_update: schemas.UsuarioUpdate, db: S
     # Cuenta QGIS (solo lectura) según el permiso qgis_sync del rol
     aviso = pg_roles.sincronizar(
         db, db_user.username, tiene_permiso(db_user, "qgis_sync"),
-        password=user_update.password, activo=bool(db_user.activo)
+        password=user_update.password, activo=bool(db_user.activo),
+        editor=tiene_permiso(db_user, "qgis_editar")
     )
     if aviso and tiene_permiso(db_user, "qgis_sync"):
         log_audit(db, "WARNING", "QGIS_ROLE", aviso)

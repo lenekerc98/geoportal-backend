@@ -337,7 +337,7 @@ def clone_database(
         # 3. Recrear la vista v_predio_completo en la base destino
         with dest_engine.connect() as conn:
             conn.execute(text("""
-                CREATE OR REPLACE VIEW catastro.v_predio_completo AS
+                CREATE OR REPLACE VIEW catastro.v_predio_completo WITH (security_invoker = true) AS
                 SELECT 
                     p.id,
                     p.cod_catastral,
