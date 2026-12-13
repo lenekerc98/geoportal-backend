@@ -567,11 +567,17 @@ def procesar_shapefile(
 
         encoding_flags = ["-oo", f"ENCODING={detected_encoding}"]
 
+        from app.core.pg_cli import ogr_pg_dsn, ocultar
+        pg_dsn, pg_env = ogr_pg_dsn(db_url)
+        # B1: reproyectar siempre a UTM 17S; sin .prj se asume que ya está en 32717
+        tiene_prj = os.path.exists(os.path.splitext(shp_file)[0] + ".prj") if str(shp_file).lower().endswith(".shp") else True
+        srs_flags = ["-t_srs", "EPSG:32717"] if tiene_prj else ["-a_srs", "EPSG:32717"]
         cmd = [
             _resolve_ogr2ogr_exe(),
             "-f", "PostgreSQL",
-            f"PG:{db_url}",
+            pg_dsn,
             shp_file,
+            *srs_flags,
             *encoding_flags,
             "-fieldTypeToString", "All",
             "-lco", f"SCHEMA={schema_raw}",
@@ -585,14 +591,14 @@ def procesar_shapefile(
             "-overwrite"
         ]
         
-        logging.info(f"Ejecutando ogr2ogr con encoding={detected_encoding}: {' '.join(cmd)}")
-        result = subprocess.run(cmd, capture_output=True)
-        stderr_str = result.stderr.decode('utf-8', errors='replace') if result.stderr else ""
+        logging.info(f"Ejecutando ogr2ogr con encoding={detected_encoding} hacia {schema_raw}.{tabla_raw}")
+        result = subprocess.run(cmd, capture_output=True, env=pg_env, timeout=1800)
+        stderr_str = ocultar(result.stderr.decode('utf-8', errors='replace') if result.stderr else "", db_url)
         stdout_str = result.stdout.decode('utf-8', errors='replace') if result.stdout else ""
         
         if result.returncode != 0:
             logging.error(f"Error en ogr2ogr (código {result.returncode}): {stderr_str}")
-            raise RuntimeError(f"Error al procesar el archivo espacial con ogr2ogr: {stderr_str}")
+            raise RuntimeError(f"Error al procesar el archivo espacial con ogr2ogr: {stderr_str[:500]}")
             
         import re
         import unicodedata
@@ -1239,11 +1245,16 @@ def analizar_shapefile(
             except Exception:
                 pass
 
+        from app.core.pg_cli import ogr_pg_dsn, ocultar
+        pg_dsn, pg_env = ogr_pg_dsn(db_url)
+        tiene_prj = os.path.exists(os.path.splitext(shp_file)[0] + ".prj") if str(shp_file).lower().endswith(".shp") else True
+        srs_flags = ["-t_srs", "EPSG:32717"] if tiene_prj else ["-a_srs", "EPSG:32717"]
         cmd = [
             _resolve_ogr2ogr_exe(),
             "-f", "PostgreSQL",
-            f"PG:{db_url}",
+            pg_dsn,
             shp_file,
+            *srs_flags,
             "-oo", f"ENCODING={detected_encoding}",
             "-fieldTypeToString", "All",
             "-lco", f"SCHEMA={schema_raw}",
@@ -1257,8 +1268,8 @@ def analizar_shapefile(
             "-overwrite"
         ]
         logging.info(f"Ejecutando ogr2ogr en staging ({schema_raw}.{tabla_staging})")
-        result = subprocess.run(cmd, capture_output=True)
-        stderr_str = result.stderr.decode('utf-8', errors='replace') if result.stderr else ""
+        result = subprocess.run(cmd, capture_output=True, env=pg_env, timeout=1800)
+        stderr_str = ocultar(result.stderr.decode('utf-8', errors='replace') if result.stderr else "", db_url)
         stdout_str = result.stdout.decode('utf-8', errors='replace') if result.stdout else ""
 
         # Column resolution y verificación de existencia de tabla staging en catastro
@@ -1569,8 +1580,9 @@ def confirmar_importacion_shapefile(
     import re
     import unicodedata
 
-    SAFE_IDENT = re.compile(r"^[a-zA-Z0-9_.]+$")
-    if not SAFE_IDENT.match(staging_table):
+    # Solo tablas temporales de importación: nunca tablas del sistema
+    SAFE_IDENT = re.compile(r"^catastro\.stg_[0-9a-f]{8}$")
+    if not SAFE_IDENT.match(staging_table or ""):
         raise ValueError("Nombre de tabla staging inválido")
 
     try:

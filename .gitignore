@@ -9,3 +9,8 @@ __pycache__/
 venv/
 env/
 .venv/
+
+# Auditoría 2026-12-12
+*.bak
+.env.*
+!.env.example

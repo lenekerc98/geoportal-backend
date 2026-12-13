@@ -72,12 +72,14 @@ def get_sqlserver_connection():
             "La sincronización directa con SQL Server requiere 'pyodbc' y el driver ODBC."
         ) from exc
 
-    host = os.getenv("SQLSERVER_HOST", "192.168.18.22")
+    host = os.getenv("SQLSERVER_HOST")
     port = os.getenv("SQLSERVER_PORT", "1433")
-    database = os.getenv("SQLSERVER_DB", "muvp_urdaneta")
-    user = os.getenv("SQLSERVER_USER", "sa")
-    password = os.getenv("SQLSERVER_PASSWORD", "vent@n@s2016")
+    database = os.getenv("SQLSERVER_DB")
+    user = os.getenv("SQLSERVER_USER")
+    password = os.getenv("SQLSERVER_PASSWORD")
     driver = os.getenv("SQLSERVER_DRIVER", "ODBC Driver 18 for SQL Server")
+    if not all([host, database, user, password]):
+        raise RuntimeError("Faltan variables SQLSERVER_HOST / SQLSERVER_DB / SQLSERVER_USER / SQLSERVER_PASSWORD.")
 
     conn_str = (
         f"DRIVER={{{driver}}};"

@@ -23,3 +23,9 @@ Ortofotos/
 *.tif
 *.ovr
 *.vrt
+
+# Secretos y basura (auditoría 2026-12-12)
+.env*
+!.env.example
+*.bak
+scripts/*.json

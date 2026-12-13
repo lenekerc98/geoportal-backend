@@ -1,6 +1,7 @@
+import os
 import psycopg2
 
-DB_URL = "postgresql://postgres:L3n3k3rx98.@127.0.0.1:5432/catastro_db"
+DB_URL = os.environ["DATABASE_URL"]
 conn = psycopg2.connect(DB_URL)
 cursor = conn.cursor()
 

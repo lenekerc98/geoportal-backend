@@ -9,9 +9,7 @@ import os
 
 router = APIRouter(prefix="/configuracion", tags=["Configuracion"])
 
-def get_fernet():
-    key = os.getenv("SMTP_SECRET_KEY", "b41M_M2qS7_b7zXh5V_N9C_M8YqP1y_p-L5Z7b2qP_o=")
-    return Fernet(key.encode())
+from app.core.secretos import get_fernet  # noqa: E402  (sin clave por defecto)
 
 @router.get("/smtp", response_model=ConfiguracionSMTPResponse)
 def get_smtp_config(db: Session = Depends(get_db), current_user=Depends(get_current_user)):

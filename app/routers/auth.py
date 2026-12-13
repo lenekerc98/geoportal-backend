@@ -1,5 +1,7 @@
 import os
-from fastapi import APIRouter, Depends, HTTPException, status
+import time
+import threading
+from fastapi import APIRouter, Depends, HTTPException, status, Request
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.orm import Session
 from sqlalchemy import func
@@ -14,16 +16,62 @@ from app.core.logger import log_audit
 
 router = APIRouter(tags=["Autenticación"])
 
+# --- Límite de intentos de login (en memoria, por IP y por usuario) ---
+_MAX_INTENTOS = int(os.getenv("LOGIN_MAX_INTENTOS", "8"))
+_VENTANA_SEG = int(os.getenv("LOGIN_VENTANA_SEG", "900"))
+_intentos = {}
+_lock_intentos = threading.Lock()
+
+
+def _ip_cliente(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    return request.client.host if request.client else "0.0.0.0"
+
+
+def _bloqueado(claves) -> bool:
+    ahora = time.time()
+    with _lock_intentos:
+        for k in claves:
+            lst = [t for t in _intentos.get(k, []) if ahora - t < _VENTANA_SEG]
+            _intentos[k] = lst
+            if len(lst) >= _MAX_INTENTOS:
+                return True
+    return False
+
+
+def _registrar_fallo(claves) -> None:
+    ahora = time.time()
+    with _lock_intentos:
+        if len(_intentos) > 20000:
+            _intentos.clear()
+        for k in claves:
+            _intentos.setdefault(k, []).append(ahora)
+
+
+def _limpiar(claves) -> None:
+    with _lock_intentos:
+        for k in claves:
+            _intentos.pop(k, None)
+
 
 @router.post("/token", response_model=schemas.Token)
-def login_for_access_token(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
+def login_for_access_token(request: Request, form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
     # Buscar el usuario en la base de datos
     clean_username = form_data.username.strip()
+    claves = [f"ip:{_ip_cliente(request)}", f"user:{clean_username.lower()}"]
+    if _bloqueado(claves):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Demasiados intentos fallidos. Espera unos minutos e inténtalo de nuevo.",
+        )
     user = db.query(Usuario).filter(func.lower(Usuario.username) == func.lower(clean_username)).first()
     
     # Verificar credenciales
     if not user or not security.verify_password(form_data.password, user.password_hash):
-        log_audit(db, "WARNING", "LOGIN_FAILED", f"Intento fallido: usuario {form_data.username} incorrecto.")
+        _registrar_fallo(claves)
+        log_audit(db, "WARNING", "LOGIN_FAILED", f"Intento fallido: usuario {clean_username[:50]} incorrecto.")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect username or password",
@@ -32,12 +80,14 @@ def login_for_access_token(form_data: OAuth2PasswordRequestForm = Depends(), db:
     
     if not user.activo:
         raise HTTPException(status_code=400, detail="Usuario inactivo")
-    token_minutes = max(ACCESS_TOKEN_EXPIRE_MINUTES, 43200)
+    _limpiar(claves[1:])
+    token_minutes = ACCESS_TOKEN_EXPIRE_MINUTES
     access_token_expires = timedelta(minutes=token_minutes)
     
     # Obtener el nombre del rol y permisos para incluirlos en el token
     role_name = user.rol.nombre if user.rol else "user"
-    user_permisos = user.rol.permisos if (user.rol and user.rol.permisos) else {}
+    from app.core.permisos import permisos_efectivos
+    user_permisos = permisos_efectivos(user.rol)
 
     default_center = user.empresa.parametros.get("defaultCenter") if user.empresa and user.empresa.parametros else None
     access_token = security.create_access_token(
@@ -46,7 +96,8 @@ def login_for_access_token(form_data: OAuth2PasswordRequestForm = Depends(), db:
             "role": role_name,
             "empresa_id": user.id_empresa,
             "defaultCenter": default_center,
-            "permisos": user_permisos
+            "permisos": user_permisos,
+            "pwd": security.huella_password(user.password_hash)
         },
         expires_delta=access_token_expires
     )
@@ -98,7 +149,7 @@ def login_brigadista(req: BrigadistaLoginRequest, request: Request, db: Session 
 
     existente = db.execute(text("""
         SELECT id, activo, empresa_id, proyecto_id FROM seguridad.operador_temporal 
-        WHERE dispositivo_uuid = :uuid AND nombre ILIKE :nom AND apellido ILIKE :ape
+        WHERE dispositivo_uuid = :uuid AND LOWER(nombre) = LOWER(:nom) AND LOWER(apellido) = LOWER(:ape)
     """), {"uuid": uuid_clean, "nom": nombre_clean, "ape": apellido_clean}).fetchone()
 
     if existente:
@@ -158,7 +209,7 @@ def login_brigadista(req: BrigadistaLoginRequest, request: Request, db: Session 
     username_sub = f"brigadista_{op_id}"
 
     # Token con 30 días para que no se cierre en campo
-    expires_delta = timedelta(days=30)
+    expires_delta = timedelta(days=security.BRIGADISTA_TOKEN_DAYS)
     access_token = security.create_access_token(
         data={
             "sub": username_sub,

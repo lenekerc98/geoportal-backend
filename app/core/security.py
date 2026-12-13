@@ -7,16 +7,23 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+import hashlib
+
 SECRET_KEY = os.getenv("SECRET_KEY")
-if not SECRET_KEY:
-    # Clave persistente para desarrollo local
-    SECRET_KEY = "dev_secret_key_catastro_2026_change_in_production"
-    import warnings
-    warnings.warn("SECRET_KEY no configurada en .env. Se está usando una clave fija de desarrollo.")
+if not SECRET_KEY or len(SECRET_KEY) < 32:
+    # Sin valor por defecto: con una clave conocida cualquiera podría firmar tokens de Superadmin.
+    raise RuntimeError("SECRET_KEY no está configurada (o tiene menos de 32 caracteres). Defínela en las variables de entorno.")
 
 ALGORITHM = os.getenv("ALGORITHM", "HS256")
-# 30 dias por defecto (43200 min) para operaciones de campo
-ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "43200"))
+# Duración de la sesión web (minutos). 12 h por defecto.
+ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "720"))
+# Operadores de campo (app móvil offline): días. Revocable desactivando al operador.
+BRIGADISTA_TOKEN_DAYS = int(os.getenv("BRIGADISTA_TOKEN_DAYS", "30"))
+
+
+def huella_password(password_hash: str) -> str:
+    """Huella corta del hash: al cambiar la contraseña se invalidan los tokens anteriores."""
+    return hashlib.sha256((SECRET_KEY + (password_hash or "")).encode("utf-8")).hexdigest()[:16]
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
     try:

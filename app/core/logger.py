@@ -7,9 +7,7 @@ from app.models.log import Log
 from app.core.database import SessionLocal
 from cryptography.fernet import Fernet
 
-def get_fernet():
-    key = os.getenv("SMTP_SECRET_KEY", "b41M_M2qS7_b7zXh5V_N9C_M8YqP1y_p-L5Z7b2qP_o=")
-    return Fernet(key.encode())
+from app.core.secretos import get_fernet  # noqa: E402  (sin clave por defecto)
 
 def enviar_correo_alerta(log_id: int, asunto: str, cuerpo: str):
     """Envía un correo usando SMTP leyendo config de BD y actualiza el estado en el log"""

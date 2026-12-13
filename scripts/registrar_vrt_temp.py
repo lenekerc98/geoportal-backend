@@ -3,7 +3,7 @@ from osgeo import gdal, osr
 import psycopg2
 
 VRT_FILE = r"C:\LNCZ\proyecto-catastro-2026\backend\ortofotos.vrt"
-DB_URL = "postgresql://postgres:L3n3k3rx98.@127.0.0.1:5432/catastro_db"
+DB_URL = os.environ["DATABASE_URL"]
 
 print("Calculando polígono gigante del VRT...")
 gdal.UseExceptions()

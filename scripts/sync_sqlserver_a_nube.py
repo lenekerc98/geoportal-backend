@@ -93,7 +93,7 @@ def get_sqlserver_conn():
     port = os.getenv("SQLSERVER_PORT", "1433")
     db = os.getenv("SQLSERVER_DB", "muvp_urdaneta")
     user = os.getenv("SQLSERVER_USER", "sa")
-    pwd = os.getenv("SQLSERVER_PASSWORD", "vent@n@s2016")
+    pwd = os.environ["SQLSERVER_PASSWORD"]
 
     candidates.append(
         f"DRIVER={{ODBC Driver 18 for SQL Server}};SERVER={host},{port};DATABASE={db};UID={user};PWD={pwd};TrustServerCertificate=yes;Connection Timeout=3;"

@@ -1,4 +1,6 @@
 import os
+import re
+import logging
 from fastapi import APIRouter, Request, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from sqlalchemy import text
@@ -28,7 +30,8 @@ def health_check(db: Session = Depends(get_db)):
         db.execute(text("SELECT 1"))
         health_status["database"] = "OK"
     except Exception as e:
-        health_status["database"] = f"ERROR: {str(e)}"
+        logging.warning("Health check DB: %s", e)
+        health_status["database"] = "ERROR"
 
     # Check Storage
     try:
@@ -135,7 +138,7 @@ def report_frontend_error(data: FrontendErrorReport, db: Session = Depends(get_d
     if debe_enviar_alerta:
         _LAST_FRONTEND_ALERT = now
 
-    url_safe = str(data.url or '')[:255]
+    url_safe = re.sub(r'(token=)[^&#]+', r'\1***', str(data.url or ''))[:255]
     user_safe = str(data.user or '')[:100]
     error_safe = str(data.error or '')[:1500]
 
@@ -193,7 +196,7 @@ def get_database_info(
     return {
         "active_env": active_env,
         "is_superadmin": is_super,
-        "host": "catastro-db.c09cqw60mwqw.us-east-1.rds.amazonaws.com",
+        "host": "AWS RDS" if not is_super else "AWS RDS (us-east-1)",
         "databases": {
             "prod": prod_info,
             "test": test_info
@@ -295,9 +298,12 @@ def clone_database(
         import uuid
         temp_sql = os.path.join(tempfile.gettempdir(), f"dump_sync_{uuid.uuid4().hex[:8]}.sql")
         try:
+            from app.core.pg_cli import libpq_dsn, ocultar
+            src_dsn, src_env = libpq_dsn(source)
+            dst_dsn, dst_env = libpq_dsn(dest)
             cmd_dump = [
                 pg_dump,
-                f"--dbname={source}",
+                f"--dbname={src_dsn}",
                 "--schema=seguridad",
                 "--schema=catastro",
                 "--clean",
@@ -306,19 +312,21 @@ def clone_database(
                 "--no-privileges",
                 "-f", temp_sql
             ]
-            res_dump = subprocess.run(cmd_dump, capture_output=True, text=True, timeout=120)
+            res_dump = subprocess.run(cmd_dump, capture_output=True, text=True, timeout=600, env=src_env)
             if res_dump.returncode != 0:
-                raise RuntimeError(f"Error en pg_dump: {res_dump.stderr}")
+                raise RuntimeError(f"Error en pg_dump: {ocultar(res_dump.stderr, source)[:500]}")
 
+            # Restauración atómica: si algo falla no queda la base a medias
             cmd_restore = [
                 psql,
-                f"--dbname={dest}",
-                "-v", "ON_ERROR_STOP=0",
+                f"--dbname={dst_dsn}",
+                "-v", "ON_ERROR_STOP=1",
+                "--single-transaction",
                 "-f", temp_sql
             ]
-            res_restore = subprocess.run(cmd_restore, capture_output=True, text=True, timeout=180)
-            if res_restore.returncode != 0 and "error" in (res_restore.stderr or "").lower():
-                logging.warning(f"Avisos durante psql restore: {res_restore.stderr}")
+            res_restore = subprocess.run(cmd_restore, capture_output=True, text=True, timeout=900, env=dst_env)
+            if res_restore.returncode != 0:
+                raise RuntimeError(f"Error en la restauración (no se aplicó ningún cambio): {ocultar(res_restore.stderr, dest)[:500]}")
         finally:
             if os.path.exists(temp_sql):
                 try:

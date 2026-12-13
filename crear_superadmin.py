@@ -1,3 +1,8 @@
+import os as _os
+_SUPER_USER = _os.getenv("SUPERADMIN_USERNAME")
+_SUPER_PASS = _os.getenv("SUPERADMIN_PASSWORD")
+if not _SUPER_USER or not _SUPER_PASS or len(_SUPER_PASS) < 12:
+    raise SystemExit("Define SUPERADMIN_USERNAME y SUPERADMIN_PASSWORD (mín. 12 caracteres) en el entorno antes de ejecutar este script.")
 import os
 import sys
 
@@ -41,25 +46,20 @@ def seed_db():
             print("Empresa 'Catastro Principal' creada.")
 
         # 3. Crear usuario Icedeno
-        usuario_existente = db.query(Usuario).filter(Usuario.username == "lcedeno").first()
+        usuario_existente = db.query(Usuario).filter(Usuario.username == _SUPER_USER).first()
         if not usuario_existente:
             admin_user = Usuario(
-                username="lcedeno",
-                password_hash=get_password_hash("lenekerc98"),
+                username=_SUPER_USER,
+                password_hash=get_password_hash(_SUPER_PASS),
                 id_rol=1, # Superadmin
                 id_empresa=None, # Superadmin puede ver todo
                 activo=True
             )
             db.add(admin_user)
-            print("Usuario 'lcedeno' (Superadmin) creado correctamente.")
+            print(f"Usuario '{_SUPER_USER}' (Superadmin) creado correctamente.")
             
-            # También intentar crearlo en el motor PostgreSQL real para QGIS
-            try:
-                db.execute(text(f"CREATE USER lcedeno WITH PASSWORD 'lenekerc98'"))
-                db.execute(text(f"ALTER USER lcedeno LOGIN SUPERUSER"))
-                print("Usuario de base de datos 'lcedeno' creado y con permisos de superusuario.")
-            except Exception as e:
-                print(f"Nota: El usuario PostgreSQL 'lcedeno' ya existe o hubo un aviso: {e}")
+            # Ya no se crea un rol PostgreSQL (y nunca SUPERUSER): el acceso desde QGIS
+            # es de solo lectura y se gestiona con el permiso qgis_sync (app/core/pg_roles.py).
 
         db.commit()
         print("\n¡Base de datos inicializada con éxito! Ya puedes iniciar sesión.")

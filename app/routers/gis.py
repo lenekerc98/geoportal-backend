@@ -18,9 +18,43 @@ import re
 from datetime import timezone
 
 from app.core.database import get_db
+from app.core.permisos import require_permiso, es_superadmin
+from app.core.acceso import (empresa_efectiva, assert_empresa, puede_ver_empresa, assert_predio_access,
+                              assert_predio_access_por_codigo, registrar_staging, validar_staging, liberar_staging)
 from app.routers.users import get_current_user
 from app.models import Usuario
 from app import schemas
+
+
+def _emp_filtro(user):
+    """None para el Superadministrador (sin filtro); si no, la empresa del usuario (-1 si no tiene)."""
+    if es_superadmin(user):
+        return None
+    emp = getattr(user, "id_empresa", None)
+    return emp if emp is not None else -1
+
+
+def _assert_capa(db, user, tabla_db: str, escritura: bool = False):
+    """Capas adicionales: propias de la empresa o globales (empresa_id NULL, solo lectura)."""
+    row = db.execute(text("SELECT id, empresa_id FROM catastro.capas_adicionales WHERE tabla_db = :t"), {"t": tabla_db}).first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Capa no encontrada")
+    if es_superadmin(user):
+        return row
+    propia = row[1] is not None and row[1] == getattr(user, "id_empresa", None)
+    if propia or (row[1] is None and not escritura):
+        return row
+    raise HTTPException(status_code=404 if not escritura or row[1] is not None else 403,
+                        detail="Capa no encontrada" if row[1] is not None else "Solo el Superadministrador puede modificar capas globales.")
+
+
+def _assert_elemento(db, user, elemento_id: int):
+    row = db.execute(text("""SELECT ca.tabla_db FROM catastro.elementos_adicionales ea
+                             JOIN catastro.capas_adicionales ca ON ea.capa_id = ca.id WHERE ea.id = :id"""),
+                     {"id": elemento_id}).first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Elemento no encontrado")
+    _assert_capa(db, user, row[0], escritura=True)
 from app.core.ortofoto_service import procesar_ortofoto_background, PROGRESS_STORE
 from app.core.catalogacion_service import run_catalogacion_masiva
 from app.core.logger import log_audit
@@ -134,7 +168,7 @@ async def get_predios_geojson(
     """.format(
         "AND fecha_creacion >= :fecha_inicio" if fecha_inicio else "",
         "AND fecha_creacion <= :fecha_fin" if fecha_fin else "",
-        "AND fecha_creacion <= :fecha_historica AND (fecha_baja IS NULL OR fecha_baja > :fecha_historica)" if fecha_historica else "AND (fecha_baja IS NULL OR fecha_baja > CURRENT_TIMESTAMP) AND (fecha_creacion IS NULL OR fecha_creacion <= CURRENT_DATE)"
+        "AND fecha_creacion <= :fecha_historica AND (fecha_baja IS NULL OR fecha_baja > :fecha_historica)" if fecha_historica else "AND (fecha_baja IS NULL OR fecha_baja > CURRENT_TIMESTAMP) AND (fecha_creacion IS NULL OR fecha_creacion < CURRENT_DATE + INTERVAL '1 day')"
     ))
     try:
         role_name = current_user.rol.nombre if (hasattr(current_user, 'rol') and current_user.rol) else getattr(current_user, 'role', '')
@@ -156,7 +190,7 @@ async def get_predios_geojson(
             detail=f"Error al obtener datos espaciales de predios: {str(e)}"
         )
 
-@router.post("/posesionarios", response_model=schemas.Posesionario, status_code=status.HTTP_201_CREATED)
+@router.post("/posesionarios", response_model=schemas.Posesionario, status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_permiso("editar_predio"))])
 async def create_posesionario(pos: schemas.PosesionarioBase, db: Session = Depends(get_db), current_user: Any = Depends(get_current_user)):
     """
     Crear un nuevo posesionario. Si la cédula ya existe, devuelve el existente.
@@ -203,7 +237,7 @@ async def listar_posesionarios(
     """
     Listar posesionarios para caché y autocompletado en la aplicación móvil y geoportal.
     """
-    target_emp_id = empresa_id or getattr(current_user, 'id_empresa', 2)
+    target_emp_id = empresa_id if es_superadmin(current_user) else _emp_filtro(current_user)
     sql = "SELECT id, cedula, nombre FROM catastro.posesionario WHERE 1=1"
     params = {}
     if target_emp_id:
@@ -222,8 +256,9 @@ async def buscar_posesionario(cedula: str, db: Session = Depends(get_db), curren
     """
     Buscar un posesionario por su cédula para autocompletar formularios.
     """
-    query = text("SELECT id, cedula, nombre FROM catastro.posesionario WHERE cedula = :cedula")
-    result = db.execute(query, {"cedula": cedula}).mappings().first()
+    query = text("""SELECT id, cedula, nombre FROM catastro.posesionario WHERE cedula = :cedula
+                     AND (CAST(:emp AS INTEGER) IS NULL OR empresa_id = :emp OR empresa_id IS NULL)""")
+    result = db.execute(query, {"cedula": cedula, "emp": _emp_filtro(current_user)}).mappings().first()
     if not result:
         raise HTTPException(status_code=404, detail="Posesionario no encontrado")
     return dict(result)
@@ -238,8 +273,9 @@ async def buscar_codigo(codigo: str, db: Session = Depends(get_db), current_user
         FROM catastro.predio p
         LEFT JOIN catastro.posesionario po ON p.posesionario_id = po.id
         WHERE p.cod_catastral = :codigo
+          AND (CAST(:emp AS INTEGER) IS NULL OR p.empresa_id = :emp)
     """)
-    result = db.execute(query, {"codigo": codigo}).mappings().first()
+    result = db.execute(query, {"codigo": codigo, "emp": _emp_filtro(current_user)}).mappings().first()
     if not result:
         raise HTTPException(status_code=404, detail="Código Catastral no encontrado")
     return dict(result)
@@ -454,12 +490,26 @@ async def detectar_ubicacion(req: DetectarUbicacionRequest, db: Session = Depend
     }
 
 
-@router.post("/predios", status_code=status.HTTP_201_CREATED)
+@router.post("/predios", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_permiso("crear_predio"))])
 async def create_predio(predio: schemas.PredioCreate, db: Session = Depends(get_db), current_user: Any = Depends(get_current_user)):
     """
     Crear un nuevo predio ingresando la geometría en formato GeoJSON.
     """
     import json
+
+    # Multiempresa: solo el Superadministrador puede elegir la empresa
+    if not es_superadmin(current_user):
+        predio.empresa_id = empresa_efectiva(current_user, None)
+
+    # Idempotencia de la sincronización offline: no duplicar si ya llegó
+    offline_id = (predio.offline_id or "").strip()[:64] or None
+    if offline_id:
+        db.execute(text("""CREATE TABLE IF NOT EXISTS catastro.predio_offline_sync (
+            offline_id VARCHAR(64) PRIMARY KEY, predio_id INTEGER, fecha TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"""))
+        db.commit()
+        prev = db.execute(text("SELECT predio_id FROM catastro.predio_offline_sync WHERE offline_id = :o"), {"o": offline_id}).first()
+        if prev:
+            raise HTTPException(status_code=409, detail={"message": "duplicado: el predio ya fue sincronizado", "id": prev[0], "duplicado": True})
     
     # Validación: prevenir códigos dummy fuera de rango (ej. 1206509999999999999)
     if predio.cod_catastral:
@@ -674,6 +724,10 @@ async def create_predio(predio: schemas.PredioCreate, db: Session = Depends(get_
         
         # Generar linderos y vértices automáticamente
         _generar_vertices_y_linderos(db, new_id, predio.colindantes, predio.rumbos)
+
+        if offline_id:
+            db.execute(text("INSERT INTO catastro.predio_offline_sync (offline_id, predio_id) VALUES (:o, :p) ON CONFLICT DO NOTHING"),
+                       {"o": offline_id, "p": new_id})
         
         db.commit()
         desc_predio = f"con código catastral {predio.cod_catastral}" if predio.cod_catastral else f"{new_id}"
@@ -685,12 +739,17 @@ async def create_predio(predio: schemas.PredioCreate, db: Session = Depends(get_
         db.rollback()
         raise HTTPException(status_code=400, detail=f"Error al crear predio: {str(e)}")
 
-@router.put("/predios/{id}")
+@router.put("/predios/{id}", dependencies=[Depends(require_permiso("editar_predio"))])
 async def update_predio(id: int, predio: schemas.PredioUpdate, db: Session = Depends(get_db), current_user: Any = Depends(get_current_user)):
     """
     Actualizar un predio. Si se envía geometría, se actualiza, lo que dispara los triggers para regenerar linderos.
     """
     import json
+
+    assert_predio_access(db, current_user, id)
+    if not es_superadmin(current_user):
+        # No se permite mover un predio a otra empresa
+        predio.empresa_id = None
     
     updates = []
     params = {"id": id}
@@ -864,7 +923,7 @@ async def update_predio(id: int, predio: schemas.PredioUpdate, db: Session = Dep
         db.rollback()
         raise HTTPException(status_code=400, detail=f"Error al actualizar predio: {str(e)}")
 
-@router.delete("/predios/{id}")
+@router.delete("/predios/{id}", dependencies=[Depends(require_permiso("baja_predio"))])
 async def delete_predio(id: int, db: Session = Depends(get_db), current_user: Any = Depends(get_current_user)):
     """
     Da de baja lógica un predio (Catastro 4D) preservando su historial y aislando por empresa (Anti-BOLA).
@@ -967,7 +1026,7 @@ async def get_vertices_geojson(
         WHERE (CAST(:empresa_id AS INTEGER) IS NULL OR empresa_id = :empresa_id)
         {0};
     """.format(
-        "AND fecha_creacion <= :fecha_historica AND (fecha_baja IS NULL OR fecha_baja > :fecha_historica)" if fecha_historica else "AND (fecha_baja IS NULL OR fecha_baja > CURRENT_TIMESTAMP) AND (fecha_creacion IS NULL OR fecha_creacion <= CURRENT_DATE)"
+        "AND fecha_creacion <= :fecha_historica AND (fecha_baja IS NULL OR fecha_baja > :fecha_historica)" if fecha_historica else "AND (fecha_baja IS NULL OR fecha_baja > CURRENT_TIMESTAMP) AND (fecha_creacion IS NULL OR fecha_creacion < CURRENT_DATE + INTERVAL '1 day')"
     ))
     try:
         role_name = current_user.rol.nombre if (hasattr(current_user, 'rol') and current_user.rol) else getattr(current_user, 'role', '')
@@ -1023,7 +1082,7 @@ async def get_lineas_geojson(
         WHERE (CAST(:empresa_id AS INTEGER) IS NULL OR empresa_id = :empresa_id)
         {0};
     """.format(
-        "AND fecha_creacion <= :fecha_historica AND (fecha_baja IS NULL OR fecha_baja > :fecha_historica)" if fecha_historica else "AND (fecha_baja IS NULL OR fecha_baja > CURRENT_TIMESTAMP) AND (fecha_creacion IS NULL OR fecha_creacion <= CURRENT_DATE)"
+        "AND fecha_creacion <= :fecha_historica AND (fecha_baja IS NULL OR fecha_baja > :fecha_historica)" if fecha_historica else "AND (fecha_baja IS NULL OR fecha_baja > CURRENT_TIMESTAMP) AND (fecha_creacion IS NULL OR fecha_creacion < CURRENT_DATE + INTERVAL '1 day')"
     ))
     try:
         role_name = current_user.rol.nombre if (hasattr(current_user, 'rol') and current_user.rol) else getattr(current_user, 'role', '')
@@ -1116,10 +1175,11 @@ async def get_predio_detalle_completo(cod_catastral: str, db: Session = Depends(
         FROM catastro.predio p
         LEFT JOIN catastro.posesionario po ON p.posesionario_id = po.id
         WHERE p.cod_catastral = :cod_catastral
+          AND (CAST(:emp AS INTEGER) IS NULL OR p.empresa_id = :emp)
         ORDER BY (CASE WHEN p.fecha_baja IS NULL OR p.fecha_baja > CURRENT_TIMESTAMP THEN 0 ELSE 1 END), p.id DESC
         LIMIT 1
     """)
-    predio_row = db.execute(q_predio, {"cod_catastral": cod_catastral}).mappings().first()
+    predio_row = db.execute(q_predio, {"cod_catastral": cod_catastral, "emp": _emp_filtro(current_user)}).mappings().first()
     if not predio_row:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -1241,8 +1301,9 @@ async def get_predio_detalle_por_id(predio_id: int, db: Session = Depends(get_db
         FROM catastro.predio p
         LEFT JOIN catastro.posesionario po ON p.posesionario_id = po.id
         WHERE p.id = :predio_id
+          AND (CAST(:emp AS INTEGER) IS NULL OR p.empresa_id = :emp)
     """)
-    predio_row = db.execute(q_predio, {"predio_id": predio_id}).mappings().first()
+    predio_row = db.execute(q_predio, {"predio_id": predio_id, "emp": _emp_filtro(current_user)}).mappings().first()
     if not predio_row:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -1351,11 +1412,12 @@ async def get_predio_detalle_por_id(predio_id: int, db: Session = Depends(get_db
         linderos=linderos_list
     )
 
-@router.put("/predios/{predio_id}/angulo", status_code=status.HTTP_200_OK)
+@router.put("/predios/{predio_id}/angulo", status_code=status.HTTP_200_OK, dependencies=[Depends(require_permiso("editar_predio"))])
 async def update_predio_angulo(predio_id: int, angulo_data: schemas.PredioAnguloUpdate, db: Session = Depends(get_db), current_user: Usuario = Depends(get_current_user)):
     """
     Actualizar el ángulo de texto de un predio específico.
     """
+    assert_predio_access(db, current_user, predio_id)
     query = text("UPDATE catastro.predio SET angulo_texto = :angulo WHERE id = :id")
     result = db.execute(query, {"angulo": angulo_data.angulo_texto, "id": predio_id})
     if result.rowcount == 0:
@@ -1452,7 +1514,7 @@ async def get_codigos_catastrales(
             detail=f"Error al obtener códigos catastrales: {str(e)}"
         )
 
-@router.post("/codigos-catastrales", response_model=schemas.CodigoCatastral, status_code=status.HTTP_201_CREATED)
+@router.post("/codigos-catastrales", response_model=schemas.CodigoCatastral, status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_permiso("crear_predio"))])
 async def create_codigo_catastral(payload: schemas.CodigoCatastralBase, db: Session = Depends(get_db), current_user: Usuario = Depends(get_current_user)):
     """
     Registrar un nuevo código catastral en la tabla maestra, opcionalmente asociado a un posesionario.
@@ -1514,7 +1576,7 @@ async def create_codigo_catastral(payload: schemas.CodigoCatastralBase, db: Sess
             detail=f"Error al registrar código catastral: {str(e)}"
         )
 
-@router.delete("/codigos-catastrales/{codigo}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/codigos-catastrales/{codigo}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require_permiso("baja_predio"))])
 async def delete_codigo_catastral(codigo: str, db: Session = Depends(get_db), current_user: Usuario = Depends(get_current_user)):
     """
     Eliminar un código catastral verificando aislamiento de empresa (Anti-BOLA).
@@ -1531,6 +1593,15 @@ async def delete_codigo_catastral(codigo: str, db: Session = Depends(get_db), cu
     if role_name not in ["superadmin", "superadministrador"]:
         if current_user.id_empresa is None or row.empresa_id != current_user.id_empresa:
             raise HTTPException(status_code=403, detail="No tienes permisos para eliminar códigos catastrales de otra empresa.")
+
+    # La FK es ON DELETE CASCADE: borrar el código eliminaría físicamente predios,
+    # vértices y linderos (saltándose la baja lógica y el historial). Se impide.
+    en_uso = db.execute(text("SELECT COUNT(*) FROM catastro.predio WHERE cod_catastral = :codigo"), {"codigo": codigo}).scalar() or 0
+    if en_uso:
+        raise HTTPException(
+            status_code=409,
+            detail=f"El código '{codigo}' está asignado a {en_uso} predio(s). Da de baja los predios en lugar de borrar el código."
+        )
     
     q_delete = text("DELETE FROM catastro.codigo_catastral WHERE codigo = :codigo")
     try:
@@ -1554,7 +1625,7 @@ def _run_gdal_thread(task_id: str, ruta_absoluta: str, dpa_data: dict):
     finally:
         db.close()
 
-@router.post("/ortofotos/procesar", status_code=status.HTTP_202_ACCEPTED)
+@router.post("/ortofotos/procesar", status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(require_permiso("ortofotos"))])
 async def procesar_ortofoto(request: Request, current_user: Usuario = Depends(get_current_user)):
     """
     Endpoint para procesar una ortofoto y generar sus pirámides en segundo plano.
@@ -1570,20 +1641,22 @@ async def procesar_ortofoto(request: Request, current_user: Usuario = Depends(ge
     
     if not nombre_archivo:
         raise HTTPException(status_code=400, detail="Debe proporcionar el nombre del archivo")
-    
-    # Construir ruta absoluta
-    ruta_absoluta = nombre_archivo
-    if not os.path.isabs(nombre_archivo) and not is_s3_path(nombre_archivo):
-        base_dir = os.getenv("DIR_ORTOFOTOS_ORIGINALES")
-        if not base_dir:
-            raise HTTPException(status_code=500, detail="DIR_ORTOFOTOS_ORIGINALES no está configurado en .env")
-        ruta_absoluta = get_gdal_path(base_dir, nombre_archivo)
+
+    # Solo un nombre de archivo simple dentro de DIR_ORTOFOTOS_ORIGINALES (sin rutas ni ..)
+    if (os.path.basename(nombre_archivo) != nombre_archivo or ".." in nombre_archivo
+            or nombre_archivo.lower().startswith("/vsi") or not _TILE_NAME_RE.match(nombre_archivo)):
+        raise HTTPException(status_code=400, detail="Nombre de archivo de ortofoto inválido.")
+
+    base_dir = os.getenv("DIR_ORTOFOTOS_ORIGINALES")
+    if not base_dir:
+        raise HTTPException(status_code=500, detail="El directorio de ortofotos no está configurado en el servidor.")
+    ruta_absoluta = get_gdal_path(base_dir, nombre_archivo)
     
     # Check if the path exists (either local or via boto3 for S3)
     # Note: If it's a /vsis3/ path, we can't use check_path_exists easily unless we parse it.
     # We will just assume it's valid, GDAL will fail later if it's not.
     if not is_s3_path(base_dir) and not os.path.exists(ruta_absoluta) and not ruta_absoluta.startswith("/vsis3/"):
-        raise HTTPException(status_code=404, detail=f"El archivo no existe en el servidor: {ruta_absoluta}")
+        raise HTTPException(status_code=404, detail=f"El archivo no existe en el servidor: {nombre_archivo}")
         
     # Generar un ID único para rastrear esta tarea
     task_id = str(uuid.uuid4())
@@ -1595,7 +1668,6 @@ async def procesar_ortofoto(request: Request, current_user: Usuario = Depends(ge
     
     return {
         "mensaje": f"Procesamiento iniciado en segundo plano para {nombre_archivo}", 
-        "ruta": ruta_absoluta,
         "task_id": task_id
     }
 
@@ -1648,7 +1720,7 @@ def list_s3_files(db: Session = Depends(get_db), current_user: Usuario = Depends
         print("Error en /s3/list:", e)
         raise HTTPException(status_code=500, detail=str(e))
 
-@router.post("/import-shapefile")
+@router.post("/import-shapefile", dependencies=[Depends(require_permiso("importar_shapefile"))])
 async def import_shapefile(
     empresa_id: int,
     mapping: str,
@@ -1685,7 +1757,7 @@ async def import_shapefile(
         
     try:
         # Convertir empresa_id 0 a None para permitir capas globales / sin empresa
-        real_empresa_id = None if empresa_id == 0 else empresa_id
+        real_empresa_id = empresa_efectiva(current_user, empresa_id)
         
         assign_dict = None
         if limite_assignments:
@@ -1752,7 +1824,7 @@ class ConfirmarImportacionRequest(BaseModel):
     task_id: Optional[str] = None
     sector_default: Optional[str] = None
 
-@router.post("/analizar-shapefile")
+@router.post("/analizar-shapefile", dependencies=[Depends(require_permiso("importar_shapefile"))])
 async def endpoint_analizar_shapefile(
     empresa_id: int,
     mapping: str,
@@ -1778,18 +1850,21 @@ async def endpoint_analizar_shapefile(
         shutil.copyfileobj(file.file, buffer)
 
     try:
-        real_empresa_id = None if empresa_id == 0 else empresa_id
+        real_empresa_id = empresa_efectiva(current_user, empresa_id)
         res = analizar_shapefile(temp_zip_path, real_empresa_id, mapeo, renombrar, db)
+        registrar_staging(db, res.get("staging_table"), current_user, real_empresa_id)
         return res
+    except HTTPException:
+        raise
     except Exception as e:
         import traceback
         logging.error(f"Error analizando shapefile: {e}\n{traceback.format_exc()}")
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail="No se pudo analizar el shapefile. Revisa el archivo y el mapeo de columnas.")
     finally:
         if os.path.exists(temp_zip_path):
             os.remove(temp_zip_path)
 
-@router.post("/confirmar-importacion")
+@router.post("/confirmar-importacion", dependencies=[Depends(require_permiso("importar_shapefile"))])
 def endpoint_confirmar_importacion(
     req: ConfirmarImportacionRequest,
     db: Session = Depends(get_db),
@@ -1798,8 +1873,9 @@ def endpoint_confirmar_importacion(
     """
     Confirma y ejecuta la importación aplicando las acciones del usuario (reemplazar/omitir/crear).
     """
+    validar_staging(db, req.staging_table, current_user)
     try:
-        real_empresa_id = None if req.empresa_id == 0 else req.empresa_id
+        real_empresa_id = empresa_efectiva(current_user, req.empresa_id)
         res = confirmar_importacion_shapefile(
             staging_table=req.staging_table,
             empresa_id=real_empresa_id,
@@ -1814,6 +1890,7 @@ def endpoint_confirmar_importacion(
             proyecto_id=req.proyecto_id,
             sector_default=req.sector_default
         )
+        liberar_staging(db, req.staging_table)
         log_audit(db, "INFO", "SHAPEFILE_CONFIRMED", f"Importación confirmada: {res}", current_user.id_usuario)
         msg = "Importación finalizada con éxito"
         if res.get("codigos_ajustados", 0) > 0:
@@ -1867,6 +1944,7 @@ def get_capa_adicional_geojson(
     """
     Obtiene el GeoJSON optimizado de una capa adicional desde la tabla unificada.
     """
+    _assert_capa(db, current_user, tabla_db, escritura=False)
     query = """
         SELECT json_build_object(
             'type', 'FeatureCollection',
@@ -1896,7 +1974,7 @@ class CapaEstiloUpdate(BaseModel):
     borde_color: Optional[str] = None
     borde_grosor: Optional[int] = None
 
-@router.put("/capas-adicionales/{tabla_db}/estilo")
+@router.put("/capas-adicionales/{tabla_db}/estilo", dependencies=[Depends(require_permiso("capas_adicionales"))])
 async def update_capa_estilo(
     tabla_db: str,
     estilo: CapaEstiloUpdate,
@@ -1906,6 +1984,7 @@ async def update_capa_estilo(
     """
     Actualiza los atributos visuales (color, opacidad, borde) de una capa adicional o de límite.
     """
+    _assert_capa(db, current_user, tabla_db, escritura=True)
     updates = []
     params = {"tabla_db": tabla_db}
     if estilo.color is not None:
@@ -1927,7 +2006,7 @@ async def update_capa_estilo(
         db.commit()
     return {"message": "Estilo de capa actualizado correctamente"}
 
-@router.delete("/capa-adicional/{tabla_db}")
+@router.delete("/capa-adicional/{tabla_db}", dependencies=[Depends(require_permiso("capas_adicionales"))])
 async def delete_capa_adicional(
     tabla_db: str,
     db: Session = Depends(get_db),
@@ -1953,12 +2032,13 @@ async def delete_capa_adicional(
         db.rollback()
         raise HTTPException(status_code=500, detail=str(e))
 
-@router.delete("/elemento-adicional/{elemento_id}")
+@router.delete("/elemento-adicional/{elemento_id}", dependencies=[Depends(require_permiso("capas_adicionales"))])
 async def delete_elemento_adicional(
     elemento_id: int,
     db: Session = Depends(get_db),
     current_user: Usuario = Depends(get_current_user)
 ):
+    _assert_elemento(db, current_user, elemento_id)
     try:
         db.execute(
             text("DELETE FROM catastro.elementos_adicionales WHERE id = :id"),
@@ -1976,7 +2056,7 @@ class ElementoEstiloUpdate(BaseModel):
     borde_color: Optional[str] = None
     borde_grosor: Optional[int] = None
 
-@router.put("/elemento-adicional/{elemento_id}/estilo")
+@router.put("/elemento-adicional/{elemento_id}/estilo", dependencies=[Depends(require_permiso("capas_adicionales"))])
 async def update_elemento_estilo(
     elemento_id: int,
     estilo: ElementoEstiloUpdate,
@@ -1986,6 +2066,7 @@ async def update_elemento_estilo(
     """
     Actualiza el estilo visual individual (color, opacidad, borde) de un elemento adicional dentro de sus propiedades JSONB.
     """
+    _assert_elemento(db, current_user, elemento_id)
     try:
         estilo_dict = {k: v for k, v in estilo.dict().items() if v is not None}
         if not estilo_dict:
@@ -2004,7 +2085,7 @@ async def update_elemento_estilo(
         db.rollback()
         raise HTTPException(status_code=500, detail=str(e))
 
-@router.delete("/elemento-adicional/{elemento_id}/estilo")
+@router.delete("/elemento-adicional/{elemento_id}/estilo", dependencies=[Depends(require_permiso("capas_adicionales"))])
 async def reset_elemento_estilo(
     elemento_id: int,
     db: Session = Depends(get_db),
@@ -2013,6 +2094,7 @@ async def reset_elemento_estilo(
     """
     Elimina el estilo personalizado individual para volver al estilo por defecto de la capa.
     """
+    _assert_elemento(db, current_user, elemento_id)
     try:
         sql = """
             UPDATE catastro.elementos_adicionales
@@ -2026,7 +2108,7 @@ async def reset_elemento_estilo(
         db.rollback()
         raise HTTPException(status_code=500, detail=str(e))
 
-@router.post("/upload")
+@router.post("/upload", dependencies=[Depends(require_permiso("importar_shapefile"))])
 async def upload_file_drag_drop(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
@@ -2048,6 +2130,10 @@ async def upload_file_drag_drop(
 
     # 1. ES ORTOFOTO
     if ext in ['tif', 'tiff', 'ecw', 'jp2']:
+        from app.core.permisos import tiene_permiso
+        if not tiene_permiso(current_user, "ortofotos"):
+            os.remove(temp_path)
+            raise HTTPException(status_code=403, detail="Tu rol no tiene permiso para: Ortofotos.")
         task_id = str(uuid.uuid4())
         background_tasks.add_task(_run_gdal_thread, task_id, temp_path, {})
         return {
@@ -2095,7 +2181,7 @@ async def upload_file_drag_drop(
                 geom_type = layer.GetGeomType()
                 
                 srs = layer.GetSpatialRef()
-                srid_origen = 3857 # default asunción
+                srid_origen = 32717  # sin .prj se asume el sistema del proyecto (UTM 17S)
                 if srs:
                     srs.AutoIdentifyEPSG()
                     epsg = srs.GetAuthorityCode(None)
@@ -2137,8 +2223,9 @@ async def upload_file_drag_drop(
                             UPDATE {tabla_destino} 
                             SET geom = ST_Transform(ST_GeomFromText(:wkt, :srid_origen), 32717)
                             WHERE id = :id
+                              AND (CAST(:emp AS INTEGER) IS NULL OR empresa_id = :emp)
                         """)
-                        res = db.execute(query, {"wkt": wkt, "srid_origen": srid_origen, "id": feat_id})
+                        res = db.execute(query, {"wkt": wkt, "srid_origen": srid_origen, "id": feat_id, "emp": _emp_filtro(current_user)})
                         if res.rowcount > 0:
                             features_actualizados += 1
                             if tabla_destino == "catastro.predio":
@@ -2147,11 +2234,11 @@ async def upload_file_drag_drop(
                             # Si no existe, lo insertamos solo si es predio (lineas y puntos fallarían por FK)
                             if tabla_destino == "catastro.predio":
                                 query = text(f"""
-                                    INSERT INTO {tabla_destino} (geom)
-                                    VALUES (ST_Transform(ST_GeomFromText(:wkt, :srid_origen), 32717))
+                                    INSERT INTO {tabla_destino} (geom, empresa_id)
+                                    VALUES (ST_Transform(ST_GeomFromText(:wkt, :srid_origen), 32717), :emp_ins)
                                     RETURNING id
                                 """)
-                                res_ins = db.execute(query, {"wkt": wkt, "srid_origen": srid_origen})
+                                res_ins = db.execute(query, {"wkt": wkt, "srid_origen": srid_origen, "emp_ins": getattr(current_user, "id_empresa", None)})
                                 features_insertados += 1
                                 new_id = res_ins.scalar()
                                 _generar_vertices_y_linderos(db, new_id)
@@ -2159,11 +2246,11 @@ async def upload_file_drag_drop(
                         # Sin ID, inserción nueva (solo si es predio para evitar error de FK)
                         if tabla_destino == "catastro.predio":
                             query = text(f"""
-                                INSERT INTO {tabla_destino} (geom)
-                                VALUES (ST_Transform(ST_GeomFromText(:wkt, :srid_origen), 32717))
+                                INSERT INTO {tabla_destino} (geom, empresa_id)
+                                VALUES (ST_Transform(ST_GeomFromText(:wkt, :srid_origen), 32717), :emp_ins)
                                 RETURNING id
                             """)
-                            res_ins = db.execute(query, {"wkt": wkt, "srid_origen": srid_origen})
+                            res_ins = db.execute(query, {"wkt": wkt, "srid_origen": srid_origen, "emp_ins": getattr(current_user, "id_empresa", None)})
                             features_insertados += 1
                             new_id = res_ins.scalar()
                             _generar_vertices_y_linderos(db, new_id)
@@ -2192,7 +2279,7 @@ async def upload_file_drag_drop(
         log_audit(db, "WARNING", "UPLOAD_FORMATO_INVALIDO", "Intento de subir formato no soportado")
         raise HTTPException(status_code=400, detail="Formato no soportado. Usa .tif, .ecw, .zip (shapefile) o .geojson")
 
-@router.delete("/ortofotos/{filename}")
+@router.delete("/ortofotos/{filename}", dependencies=[Depends(require_permiso("ortofotos"))])
 async def delete_ortofoto(filename: str, db: Session = Depends(get_db), current_user: Any = Depends(get_current_user)):
     """Elimina una ortofoto del servidor y la base de datos."""
     filename = os.path.basename(filename)
@@ -2235,7 +2322,7 @@ async def delete_ortofoto(filename: str, db: Session = Depends(get_db), current_
         
     return {"mensaje": f"Ortofoto {filename} eliminada correctamente"}
 
-@router.post("/ortofotos/catalogar-masivo")
+@router.post("/ortofotos/catalogar-masivo", dependencies=[Depends(require_permiso("ortofotos"))])
 async def iniciar_catalogacion_masiva(db: Session = Depends(get_db), current_user: Usuario = Depends(get_current_user)):
     """Inicia el proceso de catalogación masiva (Mosaico y Pirámides) en segundo plano."""
     if not current_user.id_empresa:
@@ -2393,6 +2480,20 @@ def generate_tile_bytes(z: int, x: int, y: int, source_file: str) -> bytes:
 
 # Cache en memoria para rutas de archivos y no saturar la base de datos por cada tile
 _TILE_SOURCE_CACHE = {}
+_TILE_NAME_RE = re.compile(r"^[\w][\w \-\.\(\)]{0,200}\.(tif|tiff|ecw|jp2|vrt)$", re.IGNORECASE)
+
+
+def _ortofoto_en_catalogo(filename: str) -> bool:
+    """Solo se sirven ortofotos registradas en el catálogo (evita path traversal / SSRF)."""
+    if not filename or not _TILE_NAME_RE.match(filename):
+        return False
+    if any(t in filename for t in ("/", "\\", "..")) or filename.lower().startswith("/vsi"):
+        return False
+    from app.core.database import SessionLocal
+    with SessionLocal() as db_session:
+        row = db_session.execute(text("SELECT 1 FROM catastro.ortofotos_catalogo WHERE nombre_archivo = :f LIMIT 1"),
+                                 {"f": filename}).first()
+    return row is not None
 
 @router.get("/tiles/{z}/{x}/{y}.png")
 def get_tile(z: int, x: int, y: int, filename: str = None):
@@ -2401,6 +2502,10 @@ def get_tile(z: int, x: int, y: int, filename: str = None):
     try:
         source_file = VRT_FILE
         if filename:
+            if filename not in _TILE_SOURCE_CACHE and not _ortofoto_en_catalogo(filename):
+                return Response(status_code=404)
+            if len(_TILE_SOURCE_CACHE) > 5000:
+                _TILE_SOURCE_CACHE.clear()
             if filename in _TILE_SOURCE_CACHE:
                 source_file = _TILE_SOURCE_CACHE[filename]
             else:
@@ -2438,16 +2543,15 @@ def get_tile(z: int, x: int, y: int, filename: str = None):
             "Cache-Control": "public, max-age=604800, immutable"
         })
         
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        return Response(status_code=500, content=f"Tile error: {str(e)}")
+    except Exception:
+        logging.exception("Error generando tesela %s/%s/%s", z, x, y)
+        return Response(status_code=500, content="Tile error")
 
 
 
 
 
-@router.put("/predios/{id_o_codigo}/carta-topografica", status_code=status.HTTP_200_OK)
+@router.put("/predios/{id_o_codigo}/carta-topografica", status_code=status.HTTP_200_OK, dependencies=[Depends(require_permiso("editar_predio"))])
 async def update_predio_carta(
     id_o_codigo: str, 
     carta_data: schemas.PredioCartaUpdate, 
@@ -2458,6 +2562,10 @@ async def update_predio_carta(
     Actualizar el código, nombre y cuadrícula de la carta topográfica en el predio.
     Soporta ID numérico o código catastral. También registra automáticamente la carta en el catálogo global si no existe.
     """
+    if id_o_codigo.isdigit():
+        assert_predio_access(db, current_user, int(id_o_codigo))
+    else:
+        assert_predio_access_por_codigo(db, current_user, id_o_codigo)
     cod_carta = (carta_data.codigo_carta or "").strip()
     nom_carta = (carta_data.nombre_carta or "").strip()
     cuad_carta = (carta_data.cuadricula_carta or "ZONA 17S").strip()
@@ -2478,8 +2586,9 @@ async def update_predio_carta(
             SET codigo_carta = :codigo, nombre_carta = :nombre, cuadricula_carta = :cuadricula,
                 sector = :sector, parroquia = COALESCE(:parroquia, parroquia)
             WHERE cod_catastral = :id_or_cod
+              AND (CAST(:emp AS INTEGER) IS NULL OR empresa_id = :emp)
         """)
-        params = {"codigo": cod_carta or None, "nombre": nom_carta or None, "cuadricula": cuad_carta or None, "sector": sec, "parroquia": parr, "id_or_cod": id_o_codigo}
+        params = {"codigo": cod_carta or None, "nombre": nom_carta or None, "cuadricula": cuad_carta or None, "sector": sec, "parroquia": parr, "id_or_cod": id_o_codigo, "emp": _emp_filtro(current_user)}
     
     result = db.execute(query, params)
     if result.rowcount == 0:
@@ -2511,7 +2620,7 @@ async def get_cartas_topograficas(db: Session = Depends(get_db), current_user: U
     res = db.execute(query).mappings().all()
     return [schemas.CartaTopografica(**dict(r)) for r in res]
 
-@router.post("/cartas-topograficas", response_model=schemas.CartaTopografica, status_code=status.HTTP_201_CREATED)
+@router.post("/cartas-topograficas", response_model=schemas.CartaTopografica, status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_permiso("cartas_topograficas"))])
 async def create_carta_topografica(carta: schemas.CartaTopograficaCreate, db: Session = Depends(get_db), current_user: Usuario = Depends(get_current_user)):
     """
     Registrar una nueva carta topográfica en el catálogo global.
@@ -2533,7 +2642,7 @@ async def create_carta_topografica(carta: schemas.CartaTopograficaCreate, db: Se
 
 from app.services.cad_service import procesar_archivo_dxf
 
-@router.post("/import-dxf")
+@router.post("/import-dxf", dependencies=[Depends(require_permiso("cartas_topograficas"))])
 def import_dxf_file(
     file: UploadFile = File(...),
     srid: int = Form(32717),
@@ -2611,7 +2720,7 @@ class CartaMetadataUpdate(BaseModel):
     cuadricula: Optional[str] = None
     escala: Optional[str] = "1:50000"
 
-@router.put("/cad-archivos/metadata")
+@router.put("/cad-archivos/metadata", dependencies=[Depends(require_permiso("cartas_topograficas"))])
 def update_cad_metadata(
     data: CartaMetadataUpdate,
     db: Session = Depends(get_db),
@@ -2650,12 +2759,13 @@ class DefaultCartaRequest(BaseModel):
     empresa_id: int
     nombre_archivo: Optional[str] = None
 
-@router.post("/cad-archivos/predeterminada")
+@router.post("/cad-archivos/predeterminada", dependencies=[Depends(require_permiso("cartas_topograficas"))])
 async def set_default_cad_archivo(
     req: DefaultCartaRequest,
     db: Session = Depends(get_db),
     current_user: Any = Depends(get_current_user)
 ):
+    req.empresa_id = empresa_efectiva(current_user, req.empresa_id)
     emp = db.execute(text("SELECT id, nombre, parametros FROM catastro.empresa WHERE id = :id"), {"id": req.empresa_id}).mappings().first()
     if not emp:
         raise HTTPException(status_code=404, detail="Empresa no encontrada")
@@ -2680,7 +2790,7 @@ async def get_cad_archivos(empresa_id: Optional[int] = None, db: Session = Depen
     """
     Obtiene la lista de archivos CAD importados y sus capas detectadas vinculadas exactamente por nombre_archivo.
     """
-    target_empresa_id = empresa_id or getattr(current_user, 'id_empresa', None)
+    target_empresa_id = empresa_efectiva(current_user, empresa_id, requerida=False)
     default_carta = None
     if target_empresa_id:
         emp = db.execute(text("SELECT parametros FROM catastro.empresa WHERE id = :id"), {"id": target_empresa_id}).mappings().first()
@@ -2893,7 +3003,7 @@ class FraccionarRequest(BaseModel):
     lote1: dict
     lote2: dict
 
-@router.post("/predios/fraccionar")
+@router.post("/predios/fraccionar", dependencies=[Depends(require_permiso("fraccionar_predio"))])
 async def fraccionar_predio(
     req: FraccionarRequest,
     db: Session = Depends(get_db),
@@ -2912,12 +3022,21 @@ async def fraccionar_predio(
     next_fiscal_year = f"{curr_year + 1}-01-01"
 
     # 1. Verificar lote matriz
-    matriz = db.execute(text("SELECT * FROM catastro.predio WHERE id = :id"), {"id": req.matrizId}).mappings().first()
+    # Bloquear la fila del matriz para evitar dos fraccionamientos simultáneos
+    matriz = db.execute(text("SELECT * FROM catastro.predio WHERE id = :id FOR UPDATE"), {"id": req.matrizId}).mappings().first()
     if not matriz:
         raise HTTPException(status_code=404, detail="Predio matriz no encontrado")
+    if not es_superadmin(current_user) and matriz.get("empresa_id") != getattr(current_user, "id_empresa", None):
+        raise HTTPException(status_code=404, detail="Predio matriz no encontrado")
+    fb = matriz.get("fecha_baja")
+    if (matriz.get("estado") or "").lower() == "inactivo" or (fb is not None and str(fb) <= datetime.now().date().isoformat()):
+        raise HTTPException(status_code=409, detail="El predio matriz ya no está vigente; no se puede fraccionar.")
 
     user_id = getattr(current_user, 'id_usuario', None) or getattr(current_user, 'id', None)
-    empresa_to_use = req.lote2.get("empresa_id") or matriz.get("empresa_id") or getattr(current_user, 'id_empresa', None)
+    if es_superadmin(current_user):
+        empresa_to_use = req.lote2.get("empresa_id") or matriz.get("empresa_id") or getattr(current_user, 'id_empresa', None)
+    else:
+        empresa_to_use = matriz.get("empresa_id")
     proyecto_to_use = req.lote2.get("proyecto_id") or matriz.get("proyecto_id")
 
     try:
@@ -3054,6 +3173,7 @@ async def get_predio_historial(
     """
     Obtiene el historial de versiones geométricas (catastro.predio_historial) de un predio.
     """
+    assert_predio_access(db, current_user, predio_id)
     rows = db.execute(text("""
         SELECT h.id, h.predio_id, h.area_ha, h.modificado_por, h.observacion, h.fecha_registro,
                u.username AS usuario_nombre,
@@ -3078,9 +3198,22 @@ async def get_predio_historial(
     ]
 
 
-@router.put("/posesionarios/{id}")
+@router.put("/posesionarios/{id}", dependencies=[Depends(require_permiso("editar_predio"))])
 async def update_posesionario(id: int, pos: schemas.PosesionarioBase, db: Session = Depends(get_db), current_user: Any = Depends(get_current_user)):
     """Actualizar nombre o cédula de un posesionario"""
+    row = db.execute(text("SELECT empresa_id FROM catastro.posesionario WHERE id = :id"), {"id": id}).first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Posesionario no encontrado")
+    if not es_superadmin(current_user):
+        if row[0] is not None and row[0] != getattr(current_user, "id_empresa", None):
+            raise HTTPException(status_code=404, detail="Posesionario no encontrado")
+        if row[0] is None:
+            # Posesionario compartido: solo se edita si todos sus predios son de mi empresa
+            ajeno = db.execute(text("""SELECT 1 FROM catastro.predio WHERE posesionario_id = :id
+                                      AND empresa_id IS DISTINCT FROM :e LIMIT 1"""),
+                               {"id": id, "e": getattr(current_user, "id_empresa", None)}).first()
+            if ajeno:
+                raise HTTPException(status_code=403, detail="Este posesionario tiene predios en otra empresa; solo el Superadministrador puede editarlo.")
     cedula_clean = pos.cedula.strip() if pos.cedula and pos.cedula.strip() else None
     nombre_clean = pos.nombre.strip() if pos.nombre else ""
     db.execute(text("UPDATE catastro.posesionario SET nombre = :nombre, cedula = :cedula WHERE id = :id"), {
@@ -3091,9 +3224,10 @@ async def update_posesionario(id: int, pos: schemas.PosesionarioBase, db: Sessio
     db.commit()
     return {"status": "ok", "message": "Posesionario actualizado exitosamente"}
 
-@router.put("/predios/{id}/linderos")
+@router.put("/predios/{id}/linderos", dependencies=[Depends(require_permiso("editar_predio"))])
 async def update_predio_linderos(id: int, payload: schemas.PredioLinderosUpdate, db: Session = Depends(get_db), current_user: Any = Depends(get_current_user)):
     """Actualizar colindantes y rumbos de los linderos de un predio"""
+    assert_predio_access(db, current_user, id)
     for lindero in payload.linderos:
         db.execute(text("""
             UPDATE catastro.linea_lindero 

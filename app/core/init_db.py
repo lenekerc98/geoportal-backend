@@ -315,23 +315,10 @@ def init_db_schema(engine):
                 except Exception:
                     connection.rollback()
 
-            # Permisos de esquema para roles de base de datos
-            try:
-                roles_result = connection.execute(text("SELECT rolname FROM pg_roles WHERE rolcanlogin = true"))
-                roles = [row[0] for row in roles_result if not row[0].startswith("pg_") and row[0] != "postgres"]
-                for user_role in roles:
-                    try:
-                        connection.execute(text(f"GRANT USAGE ON SCHEMA catastro TO {user_role}"))
-                        connection.execute(text(f"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA catastro TO {user_role}"))
-                        connection.execute(text(f"GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA catastro TO {user_role}"))
-                        connection.execute(text(f"ALTER DEFAULT PRIVILEGES IN SCHEMA catastro GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {user_role}"))
-                        connection.execute(text(f"ALTER DEFAULT PRIVILEGES IN SCHEMA catastro GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO {user_role}"))
-                        connection.commit()
-                    except Exception:
-                        connection.rollback()
-            except Exception:
-                connection.rollback()
-                
+            # Ya NO se otorgan permisos de escritura a todos los roles con LOGIN.
+            # Las cuentas para QGIS Desktop son de solo lectura (grupo qgis_lectura,
+            # ver app/core/pg_roles.py) y se crean solo con el permiso qgis_sync.
+
             # Creación del esquema de seguridad si no existe
             try:
                 connection.execute(text("CREATE SCHEMA IF NOT EXISTS seguridad"))

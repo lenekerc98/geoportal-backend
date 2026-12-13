@@ -27,7 +27,7 @@ BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
 # Cargar archivo .env
 cargar_env_manualmente(os.path.join(BACKEND_DIR, '.env'))
 
-DB_URL = os.getenv("DATABASE_URL", "postgresql://postgres:L3n3k3rx98.@127.0.0.1:5432/catastro_db")
+DB_URL = os.environ["DATABASE_URL"]
 DIR_ORTOFOTOS = r"D:\Ortofotos_unificado"
 VRT_FILE = os.path.join(BACKEND_DIR, "ortofotos.vrt")
 SRID_DESTINO = 32717  # UTM 17S (Catastro 2026)

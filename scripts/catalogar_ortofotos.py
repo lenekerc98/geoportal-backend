@@ -72,7 +72,7 @@ class CatalogarOrtofotos(QgsProcessingAlgorithm):
             QgsProcessingParameterString(
                 self.DB_PASS,
                 'Contraseña de la Base de Datos',
-                defaultValue='L3n3k3rx98.'
+                defaultValue=''
             )
         )
 

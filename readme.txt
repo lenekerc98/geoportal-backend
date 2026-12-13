@@ -14,7 +14,7 @@ Autenticación:
 Haz clic en la pestaña Básica (al lado de Configuraciones).
 Allí ingresa:
 Usuario: postgres
-Contraseña: L3n3k3rx98.
+Contraseña: <la contraseña NO se documenta aquí; pídela al administrador>
 Detalles de la Base de Datos (Panel Derecho):
 
 Marca la casilla Listar también tablas sin geometría (o Also list tables without geometry). Esto es muy importante para que QGIS pueda mostrarte las tablas roles y usuarios, ya que no contienen columnas de mapas/geometría.

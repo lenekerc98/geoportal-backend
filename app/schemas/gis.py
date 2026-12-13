@@ -94,6 +94,7 @@ class PredioCreate(BaseModel):
     nombre_predio: Optional[str] = None
     texto_interno: Optional[str] = None
     textos_internos_json: Optional[Any] = None
+    offline_id: Optional[str] = None  # clave de idempotencia de la sincronización offline
 
 class PredioUpdate(BaseModel):
     posesionario_id: Optional[int] = None

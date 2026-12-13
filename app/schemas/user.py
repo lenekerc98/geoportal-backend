@@ -63,4 +63,5 @@ class UsuarioUpdate(BaseModel):
     cedula: Optional[str] = None
     correo: Optional[str] = None
     proyectos_ids: Optional[list[int]] = None
+    password_actual: Optional[str] = None
 
