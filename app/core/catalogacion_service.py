@@ -48,9 +48,10 @@ def run_catalogacion_masiva(db: Session, empresa_id: int):
     task_id = str(uuid.uuid4())
     PROGRESS_STORE[task_id] = {"progress": 0, "status": "Iniciando...", "error": False}
     
-    # Pasamos la URL de la base de datos y la empresa para que el hilo pueda crear su propia conexión
-    db_url = str(db.get_bind().url)
-    hilo = threading.Thread(target=_run_catalogacion_masiva, args=(task_id, db_url, empresa_id))
+    # Pasamos la URL real (con contraseña sin enmascarar en SQLAlchemy 2.0) para el hilo en segundo plano
+    bind_url = db.get_bind().url
+    db_url = bind_url.render_as_string(hide_password=False) if hasattr(bind_url, "render_as_string") else str(bind_url)
+    hilo = threading.Thread(target=_run_catalogacion_masiva, args=(task_id, db_url, empresa_id), daemon=True)
     hilo.start()
     return task_id
 
@@ -69,6 +70,7 @@ def _run_catalogacion_masiva(task_id: str, db_url: str, empresa_id: int):
         PROGRESS_STORE[task_id] = {"progress": 100, "status": f"Error: La ruta no existe o es inaccesible {DIR_ORTOFOTOS}", "error": True}
         log_audit(db, "ERROR", "CATALOGACION_MASIVA_FALLO", f"La ruta de ortofotos no existe o es inaccesible: {DIR_ORTOFOTOS}")
         db.close()
+        engine.dispose()
         return
         
     archivos = list_ortofotos(DIR_ORTOFOTOS)
@@ -77,6 +79,7 @@ def _run_catalogacion_masiva(task_id: str, db_url: str, empresa_id: int):
         PROGRESS_STORE[task_id] = {"progress": 100, "status": "Error: No hay archivos ráster para procesar.", "error": True}
         log_audit(db, "WARNING", "CATALOGACION_MASIVA_VACIA", "No se encontraron archivos en la carpeta de ortofotos.")
         db.close()
+        engine.dispose()
         return
         
     PROGRESS_STORE[task_id] = {"progress": 15, "status": f"Generando Mosaico Virtual (VRT) para {len(archivos)} ortofotos..."}
@@ -102,6 +105,7 @@ def _run_catalogacion_masiva(task_id: str, db_url: str, empresa_id: int):
         PROGRESS_STORE[task_id] = {"progress": 100, "status": f"Error en VRT: {str(vrt_err)}", "error": True}
         log_audit(db, "ERROR", "CATALOGACION_MASIVA_FALLO", f"Error generando VRT: {str(vrt_err)}")
         db.close()
+        engine.dispose()
         return
 
     PROGRESS_STORE[task_id] = {"progress": 85, "status": "Conectando a PostgreSQL para catalogar metadatos..."}
@@ -183,3 +187,4 @@ def _run_catalogacion_masiva(task_id: str, db_url: str, empresa_id: int):
         log_audit(db, "ERROR", "CATALOGACION_MASIVA_FALLO", f"Error en base de datos: {str(e)}")
     finally:
         db.close()
+        engine.dispose()

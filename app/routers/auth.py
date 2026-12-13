@@ -119,12 +119,20 @@ class BrigadistaLoginRequest(BaseModel):
 def login_brigadista(req: BrigadistaLoginRequest, request: Request, db: Session = Depends(get_db)):
     from sqlalchemy import text
     
-    ip = request.client.host if request.client else "0.0.0.0"
-    if "x-forwarded-for" in request.headers:
-        ip = request.headers["x-forwarded-for"].split(",")[0].strip()
+    ip = _ip_cliente(request)
+    claves_brig = [f"ip_brig:{ip}", f"dev_brig:{(req.dispositivo_uuid or '').strip()[:64]}"]
+    if _bloqueado(claves_brig):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Demasiados intentos de acceso móvil. Inténtalo más tarde.",
+        )
+    if not (req.nombre or "").strip() or not (req.apellido or "").strip() or len((req.dispositivo_uuid or "").strip()) < 8:
+        _registrar_fallo(claves_brig)
+        raise HTTPException(status_code=400, detail="Datos de operador o identificador de dispositivo inválidos.")
 
-    # Buscar empresa Urdaneta (id 2 o ILIKE '%urdaneta%')
-    emp = db.execute(text("SELECT id, nombre FROM catastro.empresa WHERE nombre ILIKE '%urdaneta%' LIMIT 1")).fetchone()
+    # Empresa Urdaneta (ILIKE '%urdaneta%') o, si no existe, la primera empresa registrada.
+    # (catastro.empresa no tiene columna 'activo')
+    emp = db.execute(text("SELECT id, nombre FROM catastro.empresa ORDER BY (CASE WHEN nombre ILIKE '%urdaneta%' THEN 0 ELSE 1 END), id LIMIT 1")).fetchone()
     emp_id = emp[0] if emp else 2
     emp_nombre = emp[1] if emp else "Gobierno Autónomo Descentralizado Urdaneta."
 

@@ -10,7 +10,7 @@ from app.core.init_db import configure_gdal, init_db_schema
 from app.core.logger import log_audit
 from app.models.user import Rol, Usuario
 from app.models.log import Log
-from app.routers import auth, users, config, gis, system, empresas, proyectos, dibujo, textos
+from app.routers import auth, users, config, gis, system, empresas, proyectos, dibujo, textos, qgis_proyectos
 
 # Configurar soporte para GDAL / Proj
 configure_gdal()
@@ -129,6 +129,7 @@ app.include_router(gis.router, prefix="/api")
 app.include_router(system.router, prefix="/api")
 app.include_router(dibujo.router, prefix="/api")
 app.include_router(textos.router, prefix="/api")
+app.include_router(qgis_proyectos.router, prefix="/api")
 
 # Directorio estático de uploads
 uploads_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "uploads"))

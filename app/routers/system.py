@@ -125,14 +125,24 @@ class FrontendErrorReport(BaseModel):
 
 import time
 _LAST_FRONTEND_ALERT = 0
+_REPORT_ERROR_BY_IP = {}
 
 @router.post("/report-error")
-def report_frontend_error(data: FrontendErrorReport, db: Session = Depends(get_db)):
+def report_frontend_error(data: FrontendErrorReport, request: Request, db: Session = Depends(get_db)):
     """
     Recibe un error fatal del frontend, lo registra en la bitácora y envía alerta por correo SMTP con rate-limiting.
     """
     global _LAST_FRONTEND_ALERT
     now = time.time()
+    client_ip = (request.headers.get("x-forwarded-for") or (request.client.host if request.client else "0.0.0.0")).split(",")[0].strip()
+    recent = [t for t in _REPORT_ERROR_BY_IP.get(client_ip, []) if now - t < 60]
+    if len(recent) >= 5:
+        return {"status": "throttled", "message": "Límite temporal de reportes alcanzado"}
+    if len(_REPORT_ERROR_BY_IP) > 5000:
+        _REPORT_ERROR_BY_IP.clear()
+    recent.append(now)
+    _REPORT_ERROR_BY_IP[client_ip] = recent
+
     # Limitar envío de correos a máximo 1 cada 2 minutos para evitar saturación SMTP
     debe_enviar_alerta = (now - _LAST_FRONTEND_ALERT) > 120
     if debe_enviar_alerta:

@@ -141,11 +141,12 @@ def procesar_ortofoto_background(task_id: str, ruta_archivo: str, db: Session, d
                 PROGRESS_STORE[task_id] = 70.0
                 
             else:
-                # MODO S3: Descarga temporal, procesamiento local, y subida (Previene OOM de GDAL)
-                print("[GIS Service] MODO S3: Descargando archivo desde S3 a disco local para procesamiento seguro...")
+                # MODO S3: Descarga temporal (o reutilización de archivo local subido por drag-and-drop), procesamiento local y subida a S3
+                print("[GIS Service] MODO S3: Preparando archivo local para procesamiento seguro...")
                 PROGRESS_STORE[task_id] = 15.0
                 
-                temp_dir = "/tmp/ortofotos_processing"
+                import tempfile
+                temp_dir = os.path.join(tempfile.gettempdir(), f"ortofotos_proc_{task_id}")
                 os.makedirs(temp_dir, exist_ok=True)
                 
                 nombre_base = os.path.splitext(nombre_archivo)[0]
@@ -154,66 +155,71 @@ def procesar_ortofoto_background(task_id: str, ruta_archivo: str, db: Session, d
                 ovr_local = vrt_local + ".ovr"
                 
                 s3 = boto3.client('s3')
-                
-                # 1. Descargar TIF localmente
                 bucket_orig, prefix_orig = get_s3_bucket_and_prefix(os.getenv("DIR_ORTOFOTOS_ORIGINALES"))
                 key_orig = f"{prefix_orig.rstrip('/')}/{nombre_archivo}" if prefix_orig else nombre_archivo
-                print(f"[GIS Service] Descargando {key_orig} de {bucket_orig}...")
-                s3.download_file(bucket_orig, key_orig, local_tif)
-                PROGRESS_STORE[task_id] = 25.0
-                
-                # 2. Crear VRT apuntando al TIF local
-                print("[GIS Service] Creando VRT apuntando al archivo temporal...")
-                ds_vrt = gdal.BuildVRT(vrt_local, [local_tif])
-                ds_vrt = None
-                
-                # 3. Construir pirámides OVR en el VRT local
-                print("[GIS Service] Construyendo pirámides OVR con gdaladdo (subproceso local)...")
-                cmd = [
-                    "gdaladdo", "-r", "average", "--config", "COMPRESS_OVERVIEW", "JPEG",
-                    "--config", "GDAL_CACHEMAX", "256", vrt_local, "2", "4", "8", "16", "32", "64"
-                ]
-                
-                returncode = run_gdaladdo_with_progress(cmd, task_id, 25.0, 60.0)
-                if returncode != 0:
-                    print(f"[GIS Service] Error en gdaladdo en modo nube.")
-                    PROGRESS_STORE[task_id] = -1
-                    return
-                
-                # 4. Modificar el VRT para que apunte a la ruta /vsis3/ original
-                print("[GIS Service] Reescribiendo rutas en el VRT para que apunten a S3...")
-                with open(vrt_local, 'r', encoding='utf-8') as f:
-                    vrt_content = f.read()
-                
-                import re
-                vrt_content = re.sub(
-                    r'<SourceFilename relativeToVRT="1">.*?</SourceFilename>',
-                    f'<SourceFilename relativeToVRT="0">{ruta_archivo}</SourceFilename>',
-                    vrt_content
-                )
-                
-                with open(vrt_local, 'w', encoding='utf-8') as f:
-                    f.write(vrt_content)
+
+                try:
+                    # 1. Si ruta_archivo ya es un archivo local (ej. subido vía /api/gis/upload), subirlo a S3 Originales y usarlo directamente
+                    if os.path.isfile(ruta_archivo):
+                        print(f"[GIS Service] Subiendo original local a S3 s3://{bucket_orig}/{key_orig}...")
+                        s3.upload_file(ruta_archivo, bucket_orig, key_orig)
+                        shutil.move(ruta_archivo, local_tif)
+                        ruta_archivo = f"/vsis3/{bucket_orig}/{key_orig}"
+                    else:
+                        print(f"[GIS Service] Descargando {key_orig} de {bucket_orig}...")
+                        s3.download_file(bucket_orig, key_orig, local_tif)
+                    PROGRESS_STORE[task_id] = 25.0
                     
-                PROGRESS_STORE[task_id] = 65.0
-                
-                # 5. Subir VRT y OVR generados a S3
-                comp_s3_url = os.getenv("DIR_ORTOFOTOS_COMPLEMENTOS")
-                if comp_s3_url and is_s3_path(comp_s3_url):
-                    print(f"[GIS Service] Subiendo VRT y OVR a S3: {comp_s3_url}")
-                    bucket, prefix = get_s3_bucket_and_prefix(comp_s3_url)
+                    # 2. Crear VRT apuntando al TIF local
+                    print("[GIS Service] Creando VRT apuntando al archivo temporal...")
+                    ds_vrt = gdal.BuildVRT(vrt_local, [local_tif])
+                    ds_vrt = None
                     
-                    vrt_key = f"{prefix.rstrip('/')}/{nombre_base}.vrt" if prefix else f"{nombre_base}.vrt"
-                    s3.upload_file(vrt_local, bucket, vrt_key)
+                    # 3. Construir pirámides OVR en el VRT local
+                    print("[GIS Service] Construyendo pirámides OVR con gdaladdo (subproceso local)...")
+                    cmd = [
+                        "gdaladdo", "-r", "average", "--config", "COMPRESS_OVERVIEW", "JPEG",
+                        "--config", "GDAL_CACHEMAX", "256", vrt_local, "2", "4", "8", "16", "32", "64"
+                    ]
                     
-                    if os.path.exists(ovr_local):
-                        ovr_key = f"{prefix.rstrip('/')}/{nombre_base}.vrt.ovr" if prefix else f"{nombre_base}.vrt.ovr"
-                        s3.upload_file(ovr_local, bucket, ovr_key)
-                
-                # 6. Limpieza local
-                if os.path.exists(vrt_local): os.remove(vrt_local)
-                if os.path.exists(ovr_local): os.remove(ovr_local)
-                if os.path.exists(local_tif): os.remove(local_tif)
+                    returncode = run_gdaladdo_with_progress(cmd, task_id, 25.0, 60.0)
+                    if returncode != 0:
+                        print(f"[GIS Service] Error en gdaladdo en modo nube.")
+                        PROGRESS_STORE[task_id] = -1
+                        return
+                    
+                    # 4. Modificar el VRT para que apunte a la ruta /vsis3/ original
+                    print("[GIS Service] Reescribiendo rutas en el VRT para que apunten a S3...")
+                    with open(vrt_local, 'r', encoding='utf-8') as f:
+                        vrt_content = f.read()
+                    
+                    import re
+                    vrt_content = re.sub(
+                        r'<SourceFilename relativeToVRT="1">.*?</SourceFilename>',
+                        f'<SourceFilename relativeToVRT="0">{ruta_archivo}</SourceFilename>',
+                        vrt_content
+                    )
+                    
+                    with open(vrt_local, 'w', encoding='utf-8') as f:
+                        f.write(vrt_content)
+                        
+                    PROGRESS_STORE[task_id] = 65.0
+                    
+                    # 5. Subir VRT y OVR generados a S3
+                    comp_s3_url = os.getenv("DIR_ORTOFOTOS_COMPLEMENTOS")
+                    if comp_s3_url and is_s3_path(comp_s3_url):
+                        print(f"[GIS Service] Subiendo VRT y OVR a S3: {comp_s3_url}")
+                        bucket, prefix = get_s3_bucket_and_prefix(comp_s3_url)
+                        
+                        vrt_key = f"{prefix.rstrip('/')}/{nombre_base}.vrt" if prefix else f"{nombre_base}.vrt"
+                        s3.upload_file(vrt_local, bucket, vrt_key)
+                        
+                        if os.path.exists(ovr_local):
+                            ovr_key = f"{prefix.rstrip('/')}/{nombre_base}.vrt.ovr" if prefix else f"{nombre_base}.vrt.ovr"
+                            s3.upload_file(ovr_local, bucket, ovr_key)
+                finally:
+                    # 6. Limpieza local garantizada incluso ante excepción
+                    shutil.rmtree(temp_dir, ignore_errors=True)
                 
         except Exception as e:
             import traceback

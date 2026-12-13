@@ -91,15 +91,16 @@ def get_sectores_disponibles(
     Obtener lista de sectores únicos registrados en los predios de la base de datos.
     """
     try:
+        effective_emp = empresa_efectiva(current_user, empresa_id, requerida=False)
         sql = """
             SELECT DISTINCT TRIM(sector) as sec
             FROM catastro.predio 
             WHERE sector IS NOT NULL AND TRIM(sector) != ''
         """
         params = {}
-        if empresa_id:
+        if effective_emp is not None:
             sql += " AND empresa_id = :empresa_id"
-            params["empresa_id"] = empresa_id
+            params["empresa_id"] = effective_emp
         if proyecto_id:
             sql += " AND proyecto_id = :proyecto_id"
             params["proyecto_id"] = proyecto_id
@@ -2152,6 +2153,9 @@ async def upload_file_drag_drop(
                 extract_dir = os.path.join(UPLOAD_TEMP_DIR, str(uuid.uuid4()))
                 os.makedirs(extract_dir, exist_ok=True)
                 with zipfile.ZipFile(temp_path, 'r') as zip_ref:
+                    infos = zip_ref.infolist()
+                    if len(infos) > 200 or sum(i.file_size for i in infos) > 500 * 1024 * 1024:
+                        raise HTTPException(status_code=400, detail="El archivo ZIP excede el límite permitido de seguridad (500 MB descomprimidos o >200 archivos).")
                     base_extract_abs = os.path.abspath(extract_dir)
                     for member in zip_ref.namelist():
                         dest = os.path.abspath(os.path.join(base_extract_abs, member))
@@ -2296,11 +2300,32 @@ async def delete_ortofoto(filename: str, db: Session = Depends(get_db), current_
     db.execute(q_delete, {"fname": filename})
     db.commit()
     
-    # 2. Eliminar archivos
+    # 2. Eliminar archivos locales o en S3 e invalidar cachés de teselas
+    _TILE_SOURCE_CACHE.pop(filename, None)
     try:
-        if os.path.exists(ruta): os.remove(ruta)
-        if os.path.exists(ruta + ".ovr"): os.remove(ruta + ".ovr")
-        if os.path.exists(ruta + ".vr"): os.remove(ruta + ".vr")
+        generate_tile_bytes.cache_clear()
+    except Exception:
+        pass
+    try:
+        if is_s3_path(ruta):
+            import boto3
+            from app.core.file_utils import get_s3_bucket_and_prefix
+            s3 = boto3.client("s3")
+            b_orig, k_orig = get_s3_bucket_and_prefix(ruta)
+            if b_orig and k_orig:
+                s3.delete_object(Bucket=b_orig, Key=k_orig)
+            comp_dir = os.getenv("DIR_ORTOFOTOS_COMPLEMENTOS", "")
+            if is_s3_path(comp_dir):
+                b_comp, p_comp = get_s3_bucket_and_prefix(comp_dir)
+                nombre_base = os.path.splitext(filename)[0]
+                for suffix in (f"{nombre_base}.vrt", f"{nombre_base}.vrt.ovr"):
+                    k_comp = f"{p_comp.rstrip('/')}/{suffix}" if p_comp else suffix
+                    s3.delete_object(Bucket=b_comp, Key=k_comp)
+        else:
+            if os.path.exists(ruta): os.remove(ruta)
+            if os.path.exists(ruta + ".ovr"): os.remove(ruta + ".ovr")
+            if os.path.exists(ruta + ".vrt"): os.remove(ruta + ".vrt")
+            if os.path.exists(ruta + ".vrt.ovr"): os.remove(ruta + ".vrt.ovr")
     except Exception as e:
         print(f"Error borrando archivo: {e}")
         
@@ -2429,11 +2454,19 @@ tile_semaphore = threading.Semaphore(max(6, (os.cpu_count() or 4) * 2))
 def generate_tile_bytes(z: int, x: int, y: int, source_file: str) -> bytes:
     with tile_semaphore:
         minx, miny, maxx, maxy = tile_bounds_web_mercator(x, y, z)
-        
-        warp_opts = gdal.WarpOptions(
+        # Respetar CRS nativo del GeoTIFF/VRT; solo usar EPSG:32717 como fallback si carece de metadatos SRS
+        src_srs = None
+        try:
+            ds_probe = gdal.Open(source_file)
+            if ds_probe is not None and not ds_probe.GetProjection():
+                src_srs = "EPSG:32717"
+            ds_probe = None
+        except Exception:
+            src_srs = "EPSG:32717"
+
+        warp_kwargs = dict(
             format="MEM",
             outputBounds=[minx, miny, maxx, maxy],
-            srcSRS="EPSG:32717",
             dstSRS="EPSG:3857",
             width=256,
             height=256,
@@ -2441,6 +2474,9 @@ def generate_tile_bytes(z: int, x: int, y: int, source_file: str) -> bytes:
             srcNodata="0 0 0",
             dstAlpha=True
         )
+        if src_srs:
+            warp_kwargs["srcSRS"] = src_srs
+        warp_opts = gdal.WarpOptions(**warp_kwargs)
         
         ds = gdal.Warp("", source_file, options=warp_opts)
         if ds is None:
@@ -3018,8 +3054,8 @@ async def fraccionar_predio(
     from datetime import datetime
     import json
     curr_year = datetime.now().year
-    end_curr_year = f"{curr_year}-12-31"
-    next_fiscal_year = f"{curr_year + 1}-01-01"
+    end_curr_year = f"{curr_year}-12-31 23:59:59"
+    next_fiscal_year = f"{curr_year + 1}-01-01 00:00:00"
 
     # 1. Verificar lote matriz
     # Bloquear la fila del matriz para evitar dos fraccionamientos simultáneos
@@ -3243,7 +3279,7 @@ async def update_predio_linderos(id: int, payload: schemas.PredioLinderosUpdate,
     db.commit()
     return {"status": "ok", "message": "Linderos actualizados exitosamente"}
 
-@router.get("/referencias-prediales-sql")
+@router.get("/referencias-prediales-sql", dependencies=[Depends(require_permiso("ver_referencias_sql"))])
 async def get_referencias_prediales_sql(
     force_refresh: bool = False,
     current_user: Any = Depends(get_current_user)
@@ -3253,8 +3289,11 @@ async def get_referencias_prediales_sql(
     esquema 'interoperabilidad.referencias_prediales' de PostgreSQL (sincronizado con SQL Server).
     """
     from app.services.sqlserver_service import get_referencias_prediales
+    from app.core.permisos import tiene_permiso
+    # Solo roles con permiso administrativo pueden forzar resincronización pesada contra SQL Server
+    allow_force = bool(force_refresh and (es_superadmin(current_user) or tiene_permiso(current_user, "parametros_sistema")))
     try:
-        return get_referencias_prediales(force_sync=force_refresh)
+        return get_referencias_prediales(force_sync=allow_force)
     except Exception as e:
         logging.error(f"Error consultando referencias prediales: {e}")
         raise HTTPException(
