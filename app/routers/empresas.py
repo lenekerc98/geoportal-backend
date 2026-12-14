@@ -107,8 +107,12 @@ def update_empresa(empresa_id: int, emp: schemas.EmpresaUpdate, db: Session = De
     if emp.parametros is not None: db_empresa.parametros = emp.parametros
     if emp.logo_url is not None: db_empresa.logo_url = emp.logo_url
     if emp.bandera_url is not None: db_empresa.bandera_url = emp.bandera_url
-    if emp.nombre_alcalde is not None: db_empresa.nombre_alcalde = emp.nombre_alcalde
-    if emp.nombre_director is not None: db_empresa.nombre_director = emp.nombre_director
+    # Alcalde y director se pueden vaciar: si el campo viene en el cuerpo (aunque sea null o ""),
+    # se guarda tal cual; si no viene, no se toca (p. ej. desde el gestor de empresas).
+    for campo in ("nombre_alcalde", "nombre_director"):
+        if campo in emp.model_fields_set:
+            valor = getattr(emp, campo)
+            setattr(db_empresa, campo, (valor.strip() or None) if isinstance(valor, str) else None)
     if emp.sbu_actual is not None: db_empresa.sbu_actual = emp.sbu_actual
     if emp.valor_m2_urbano is not None: db_empresa.valor_m2_urbano = emp.valor_m2_urbano
     if emp.valor_m2_rural is not None: db_empresa.valor_m2_rural = emp.valor_m2_rural
